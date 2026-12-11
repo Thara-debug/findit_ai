@@ -66,13 +66,14 @@ const STORAGE_KEYS = {
 const API_BASE = (() => {
   try {
     if (typeof window !== "undefined" && window.__FINDIT_API_URL__) {
-      return window.__FINDIT_API_URL__;
+      return window.__FINDIT_API_URL__.replace(/\/+$/, "");
     }
-    if (typeof process !== "undefined" && process.env?.VITE_API_URL) {
-      return process.env.VITE_API_URL;
+    const viteEnvUrl = import.meta?.env?.VITE_API_URL;
+    if (viteEnvUrl) {
+      return viteEnvUrl.replace(/\/+$/, "");
     }
   } catch {
-    // Fallback to local backend
+    // Fallback below
   }
   return "http://localhost:4000/api";
 })();
@@ -336,7 +337,7 @@ export default function App() {
       }
     };
     syncFromBackend();
-    const interval = setInterval(syncFromBackend, 5000);
+    const interval = setInterval(syncFromBackend, 4000);
     return () => {
       active = false;
       clearInterval(interval);
@@ -344,13 +345,13 @@ export default function App() {
   }, []);
 
   const pushSyncToBackend = async (partialState) => {
-    if (!backendConnected) return;
     try {
-      await fetch(`${API_BASE}/sync`, {
+      const res = await fetch(`${API_BASE}/sync`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(partialState),
       });
+      if (res.ok) setBackendConnected(true);
     } catch {
       // Fallback to localStorage seamlessly
     }
@@ -387,17 +388,17 @@ export default function App() {
     return organizations.filter((o) => (currentUser.organizationIds || []).includes(o.id));
   }, [organizations, currentUser]);
 
-  const resolveOrCreateOrganization = (orgNameRaw, orgTypeRaw, customOrgTypeRaw) => {
+  const resolveOrCreateOrganization = (orgNameRaw, orgTypeRaw, customOrgTypeRaw, currentOrgsList = organizations) => {
     const cleanName = orgNameRaw.trim();
     const resolvedType =
       orgTypeRaw === "Other (Custom Type)"
         ? customOrgTypeRaw.trim() || "Custom Organization"
         : orgTypeRaw;
 
-    const existing = organizations.find(
+    const existing = currentOrgsList.find(
       (o) => o.name.trim().toLowerCase() === cleanName.toLowerCase()
     );
-    if (existing) return existing;
+    if (existing) return { org: existing, nextOrgs: currentOrgsList };
 
     const newOrg = {
       id: `org-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -405,10 +406,9 @@ export default function App() {
       type: resolvedType,
       createdAt: new Date().toISOString(),
     };
-    const nextOrgs = [...organizations, newOrg];
+    const nextOrgs = [...currentOrgsList, newOrg];
     setOrganizations(nextOrgs);
-    pushSyncToBackend({ organizations: nextOrgs });
-    return newOrg;
+    return { org: newOrg, nextOrgs };
   };
 
   const handleSwitchSpace = (orgId) => {
@@ -424,7 +424,7 @@ export default function App() {
 
   const handleJoinAnotherSpace = ({ orgName, orgType, customOrgType }) => {
     if (!currentUser) return;
-    const org = resolveOrCreateOrganization(orgName, orgType, customOrgType);
+    const { org, nextOrgs } = resolveOrCreateOrganization(orgName, orgType, customOrgType);
     const nextUsers = users.map((u) => {
       if (u.id !== currentUser.id) return u;
       const nextIds = Array.from(new Set([...(u.organizationIds || []), org.id]));
@@ -435,12 +435,12 @@ export default function App() {
       };
     });
     setUsers(nextUsers);
-    pushSyncToBackend({ users: nextUsers });
+    pushSyncToBackend({ organizations: nextOrgs, users: nextUsers });
     setAddSpaceModalOpen(false);
     showToast(`Joined & switched to ${org.name}!`);
   };
 
-  const handleRegister = ({
+  const handleRegister = async ({
     fullName,
     email,
     password,
@@ -451,46 +451,100 @@ export default function App() {
     orgType,
     customOrgType,
   }) => {
-    const existingUser = users.find(
-      (u) => u.email.trim().toLowerCase() === email.trim().toLowerCase()
-    );
-    if (existingUser) {
-      return "An account with this email already exists. Please Sign In instead.";
+    try {
+      const res = await fetch(`${API_BASE}/auth/register`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fullName,
+          email,
+          password,
+          phone,
+          role,
+          department,
+          orgName,
+          orgType,
+          customOrgType,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return data.error || "Unable to create account.";
+      }
+      setBackendConnected(true);
+      setOrganizations(data.db.organizations);
+      setUsers(data.db.users);
+      setItems(data.db.items || []);
+      setMatches(data.db.matches || []);
+      setNotifications(data.db.notifications || []);
+      setCurrentUserId(data.user.id);
+      setActivePage("home");
+      showToast(`Welcome, ${data.user.fullName}! Entered ${data.org.name}.`);
+      return null;
+    } catch {
+      const existingUser = users.find(
+        (u) => u.email.trim().toLowerCase() === email.trim().toLowerCase()
+      );
+      if (existingUser) {
+        return "An account with this email already exists. Please Sign In instead.";
+      }
+      const { org, nextOrgs } = resolveOrCreateOrganization(orgName, orgType, customOrgType);
+      const newUser = {
+        id: `user-${Date.now()}`,
+        fullName: fullName.trim(),
+        email: email.trim(),
+        password,
+        phone: phone.trim(),
+        role,
+        department: department.trim(),
+        organizationIds: [org.id],
+        activeOrganizationId: org.id,
+        isVerified: true,
+      };
+      const nextUsers = [...users, newUser];
+      setUsers(nextUsers);
+      pushSyncToBackend({ organizations: nextOrgs, users: nextUsers });
+      setCurrentUserId(newUser.id);
+      setActivePage("home");
+      showToast(`Welcome, ${newUser.fullName}! Entered ${org.name}.`);
+      return null;
     }
-    const org = resolveOrCreateOrganization(orgName, orgType, customOrgType);
-    const newUser = {
-      id: `user-${Date.now()}`,
-      fullName: fullName.trim(),
-      email: email.trim(),
-      password,
-      phone: phone.trim(),
-      role,
-      department: department.trim(),
-      organizationIds: [org.id],
-      activeOrganizationId: org.id,
-      isVerified: true,
-    };
-    const nextUsers = [...users, newUser];
-    setUsers(nextUsers);
-    pushSyncToBackend({ users: nextUsers });
-    setCurrentUserId(newUser.id);
-    setActivePage("home");
-    showToast(`Welcome, ${newUser.fullName}! Entered ${org.name}.`);
-    return null;
   };
 
-  const handleLogin = ({ email, password }) => {
-    const found = users.find((u) => u.email.trim().toLowerCase() === email.trim().toLowerCase());
-    if (!found) {
-      return "No account found with that email. Please create an account first.";
+  const handleLogin = async ({ email, password }) => {
+    try {
+      const res = await fetch(`${API_BASE}/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email, password }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        return data.error || "Unable to sign in.";
+      }
+      setBackendConnected(true);
+      setOrganizations(data.db.organizations || []);
+      setUsers(data.db.users || []);
+      setItems(data.db.items || []);
+      setMatches(data.db.matches || []);
+      setNotifications(data.db.notifications || []);
+      setCurrentUserId(data.user.id);
+      setActivePage("home");
+      showToast(`Signed in as ${data.user.fullName}`);
+      return null;
+    } catch {
+      const found = users.find((u) => u.email.trim().toLowerCase() === email.trim().toLowerCase());
+      if (!found) {
+        return "No account found with that email. Please create an account first.";
+      }
+      if (found.password && found.password !== password) {
+        return "Incorrect password. Please try again.";
+      }
+      setCurrentUserId(found.id);
+      setActivePage("home");
+      showToast(`Signed in as ${found.fullName}`);
+      return null;
     }
-    if (found.password && found.password !== password) {
-      return "Incorrect password. Please try again.";
-    }
-    setCurrentUserId(found.id);
-    setActivePage("home");
-    showToast(`Signed in as ${found.fullName}`);
-    return null;
   };
 
   const orgItems = useMemo(
@@ -519,37 +573,36 @@ export default function App() {
   const handleCreateReport = async (newItemData) => {
     if (!currentUser || !activeOrgId) return;
 
-    if (backendConnected) {
-      try {
-        const res = await fetch(`${API_BASE}/items`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            ...newItemData,
-            organizationId: activeOrgId,
-            reporterId: currentUser.id,
-            reporterName: currentUser.fullName,
-          }),
-        });
-        if (res.ok) {
-          const { matches: foundMatches, db } = await res.json();
-          setItems(db.items);
-          setMatches(db.matches);
-          setNotifications(db.notifications);
-          if (foundMatches?.length > 0) {
-            showToast(
-              `AI Match Found (${foundMatches[0].confidenceScore}% ${foundMatches[0].confidenceTier})! Notification sent.`
-            );
-            setActivePage("matches");
-          } else {
-            showToast("Report saved to shared server! AI will notify you automatically when matched.");
-            setActivePage("dashboard");
-          }
-          return;
+    try {
+      const res = await fetch(`${API_BASE}/items`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ...newItemData,
+          organizationId: activeOrgId,
+          reporterId: currentUser.id,
+          reporterName: currentUser.fullName,
+        }),
+      });
+      if (res.ok) {
+        setBackendConnected(true);
+        const { matches: foundMatches, db } = await res.json();
+        setItems(db.items);
+        setMatches(db.matches);
+        setNotifications(db.notifications);
+        if (foundMatches?.length > 0) {
+          showToast(
+            `AI Match Found (${foundMatches[0].confidenceScore}% ${foundMatches[0].confidenceTier})! Notification sent.`
+          );
+          setActivePage("matches");
+        } else {
+          showToast("Report saved to shared server! AI will notify you automatically when matched.");
+          setActivePage("dashboard");
         }
-      } catch {
-        // Fall through to instant client-side AI matcher
+        return;
       }
+    } catch {
+      // Fall through to instant client-side AI matcher if offline
     }
 
     let visualSig = null;
@@ -694,12 +747,10 @@ export default function App() {
     const target = items.find((i) => i.id === itemId);
     if (!target) return;
 
-    if (backendConnected) {
-      try {
-        await fetch(`${API_BASE}/items/${itemId}`, { method: "DELETE" });
-      } catch {
-        // Fallback to local state update
-      }
+    try {
+      await fetch(`${API_BASE}/items/${itemId}`, { method: "DELETE" });
+    } catch {
+      // Fallback to local state update
     }
 
     const removedMatchIds = new Set(
@@ -1404,7 +1455,7 @@ function AuthGatewayScreen({
   const [orgName, setOrgName] = useState("");
   const [error, setError] = useState("");
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     setError("");
     if (tab === "register") {
@@ -1412,7 +1463,7 @@ function AuthGatewayScreen({
         setError("Please enter your Apartment, University, Office, or Community name.");
         return;
       }
-      const err = onRegister({
+      const err = await onRegister({
         fullName,
         email,
         password,
@@ -1425,7 +1476,7 @@ function AuthGatewayScreen({
       });
       if (err) setError(err);
     } else {
-      const err = onLogin({ email, password });
+      const err = await onLogin({ email, password });
       if (err) setError(err);
     }
   };
@@ -1453,7 +1504,7 @@ function AuthGatewayScreen({
               <Server className="w-3.5 h-3.5 text-emerald-400" />
               {backendConnected
                 ? "Connected to Express + Gemini Vision Server"
-                : "Instant Local Mode (Connect backend on :4000 for multi-device sync)"}
+                : "Connecting to Server (or running local mode)..."}
             </div>
 
             <h1 className="text-2xl font-extrabold leading-snug pt-1">
