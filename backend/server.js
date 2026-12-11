@@ -107,11 +107,18 @@ async function analyzeImageWithGemini(dataUrl) {
 }
 
 // ============================================================================
-// CROSS-MODAL AI MATCHING ENGINE
+// CROSS-MODAL AI MATCHING ENGINE (Combines Gemini Vision + Text/Attribute Traits)
 // ============================================================================
 
-function computeCrossModalMatch(lostItem, foundItem) {
-  if (lostItem.organizationId !== foundItem.organizationId) return null;
+function computeCrossModalMatch(lostItem, foundItem, dbOrgs = []) {
+  const lostOrg = dbOrgs.find((o) => o.id === lostItem.organizationId);
+  const foundOrg = dbOrgs.find((o) => o.id === foundItem.organizationId);
+  const sameSpace =
+    lostItem.organizationId === foundItem.organizationId ||
+    (lostOrg &&
+      foundOrg &&
+      lostOrg.name.trim().toLowerCase() === foundOrg.name.trim().toLowerCase());
+  if (!sameSpace) return null;
 
   let score = 0;
   const reasons = [];
@@ -308,14 +315,23 @@ app.post("/api/items", async (req, res) => {
     createdAt: new Date().toISOString(),
   };
 
+  const activeOrg = db.organizations.find((o) => o.id === newItem.organizationId);
+  const matchingOrgIds = new Set([newItem.organizationId]);
+  if (activeOrg) {
+    const normName = activeOrg.name.trim().toLowerCase();
+    db.organizations.forEach((o) => {
+      if (o.name.trim().toLowerCase() === normName) matchingOrgIds.add(o.id);
+    });
+  }
+
   const sameOrgItems = db.items.filter(
-    (i) => i.organizationId === newItem.organizationId && i.status !== "Archived"
+    (i) => matchingOrgIds.has(i.organizationId) && i.status !== "Archived"
   );
 
   // Duplicate check for found items
   if (newItem.reportType === "found") {
     for (const ef of sameOrgItems.filter((i) => i.reportType === "found")) {
-      const dup = computeCrossModalMatch(newItem, ef);
+      const dup = computeCrossModalMatch(newItem, ef, db.organizations);
       if (dup && dup.confidenceScore >= 86) {
         newItem.duplicateOf = ef.id;
         newItem.isFlagged = true;
@@ -337,7 +353,7 @@ app.post("/api/items", async (req, res) => {
   for (const cand of candidates) {
     const lostObj = newItem.reportType === "lost" ? newItem : cand;
     const foundObj = newItem.reportType === "found" ? newItem : cand;
-    const evalResult = computeCrossModalMatch(lostObj, foundObj);
+    const evalResult = computeCrossModalMatch(lostObj, foundObj, db.organizations);
 
     if (evalResult) {
       const matchObj = {
@@ -353,9 +369,11 @@ app.post("/api/items", async (req, res) => {
       };
       discoveredMatches.push(matchObj);
 
+      const lostOwner = db.users.find((u) => u.id === lostObj.reporterId);
       newNotifs.push({
         id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         userId: lostObj.reporterId,
+        recipientEmail: lostOwner?.email || "",
         organizationId: newItem.organizationId,
         matchId: matchObj.id,
         title: `${evalResult.confidenceTier} (${evalResult.confidenceScore}%) Found!`,

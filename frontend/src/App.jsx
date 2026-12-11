@@ -423,9 +423,27 @@ export default function App() {
     [organizations, activeOrgId]
   );
 
+  // Resolve all org IDs sharing the same normalized space name so phone & laptop always stay unified
+  const activeSpaceOrgIds = useMemo(() => {
+    if (!currentOrg) return new Set(activeOrgId ? [activeOrgId] : []);
+    const norm = currentOrg.name.trim().toLowerCase();
+    const matchingIds = organizations
+      .filter((o) => o.name.trim().toLowerCase() === norm)
+      .map((o) => o.id);
+    if (activeOrgId) matchingIds.push(activeOrgId);
+    return new Set(matchingIds);
+  }, [organizations, currentOrg, activeOrgId]);
+
   const userJoinedOrgs = useMemo(() => {
     if (!currentUser) return [];
-    return organizations.filter((o) => (currentUser.organizationIds || []).includes(o.id));
+    const seenNames = new Set();
+    return organizations.filter((o) => {
+      if (!(currentUser.organizationIds || []).includes(o.id)) return false;
+      const key = o.name.trim().toLowerCase();
+      if (seenNames.has(key)) return false;
+      seenNames.add(key);
+      return true;
+    });
   }, [organizations, currentUser]);
 
   const resolveOrCreateOrganization = (orgNameRaw, orgTypeRaw, customOrgTypeRaw, currentOrgsList = organizations) => {
@@ -588,13 +606,13 @@ export default function App() {
   };
 
   const orgItems = useMemo(
-    () => items.filter((i) => i.organizationId === activeOrgId && i.status !== "Archived"),
-    [items, activeOrgId]
+    () => items.filter((i) => activeSpaceOrgIds.has(i.organizationId) && i.status !== "Archived"),
+    [items, activeSpaceOrgIds]
   );
 
   const orgMatches = useMemo(
-    () => matches.filter((m) => m.organizationId === activeOrgId),
-    [matches, activeOrgId]
+    () => matches.filter((m) => activeSpaceOrgIds.has(m.organizationId)),
+    [matches, activeSpaceOrgIds]
   );
 
   const userNotifications = useMemo(
@@ -602,10 +620,13 @@ export default function App() {
       notifications.filter(
         (n) =>
           currentUser &&
-          n.userId === currentUser.id &&
-          (!n.organizationId || n.organizationId === activeOrgId)
+          (n.userId === currentUser.id ||
+            (n.recipientEmail &&
+              currentUser.email &&
+              n.recipientEmail.toLowerCase() === currentUser.email.toLowerCase())) &&
+          (!n.organizationId || activeSpaceOrgIds.has(n.organizationId))
       ),
-    [notifications, currentUser, activeOrgId]
+    [notifications, currentUser, activeSpaceOrgIds]
   );
 
   const unreadNotifCount = userNotifications.filter((n) => !n.isRead).length;
@@ -1190,6 +1211,16 @@ export default function App() {
             currentOrg={currentOrg}
             isSubmitting={isSubmittingReport}
             onSubmit={handleCreateReport}
+          />
+        )}
+
+        {activePage === "matches" && (
+          <MatchesPage
+            matches={orgMatches}
+            items={orgItems}
+            currentUser={currentUser}
+            onOpenChat={(matchId) => setActiveChatMatchId(matchId)}
+            onOpenClaim={(matchObj) => setClaimTargetMatch(matchObj)}
           />
         )}
 
