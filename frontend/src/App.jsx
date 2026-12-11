@@ -95,6 +95,42 @@ function saveState(key, value) {
   }
 }
 
+// Automatically compress camera/gallery photos (~60KB) for fast mobile uploads & AI vision
+function compressImageFile(file, maxDim = 850, quality = 0.78) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          let { width, height } = img;
+          if (width > maxDim || height > maxDim) {
+            if (width > height) {
+              height = Math.round((height * maxDim) / width);
+              width = maxDim;
+            } else {
+              width = Math.round((width * maxDim) / height);
+              height = maxDim;
+            }
+          }
+          const canvas = document.createElement("canvas");
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext("2d");
+          ctx.drawImage(img, 0, 0, width, height);
+          resolve(canvas.toDataURL("image/jpeg", quality));
+        } catch {
+          resolve(reader.result);
+        }
+      };
+      img.onerror = () => resolve(reader.result);
+      img.src = reader.result;
+    };
+    reader.onerror = () => resolve(null);
+    reader.readAsDataURL(file);
+  });
+}
+
 // ============================================================================
 // CLIENT-SIDE IMAGE VISUAL SIGNATURE & CROSS-MODAL AI MATCHER (FALLBACK)
 // ============================================================================
@@ -297,6 +333,7 @@ export default function App() {
   const [notifDrawerOpen, setNotifDrawerOpen] = useState(false);
   const [addSpaceModalOpen, setAddSpaceModalOpen] = useState(false);
   const [backendConnected, setBackendConnected] = useState(false);
+  const [isSubmittingReport, setIsSubmittingReport] = useState(false);
   const [toast, setToast] = useState(null);
 
   const [activeChatMatchId, setActiveChatMatchId] = useState(null);
@@ -319,30 +356,33 @@ export default function App() {
   useEffect(() => {
     let active = true;
     const syncFromBackend = async () => {
+      if (isSubmittingReport) return;
       try {
         const res = await fetch(`${API_BASE}/state`);
         if (!res.ok) return;
         const db = await res.json();
-        if (!active) return;
+        if (!active || isSubmittingReport) return;
         setBackendConnected(true);
         if (db.organizations?.length) setOrganizations(db.organizations);
         if (db.users?.length) setUsers(db.users);
-        if (db.items) setItems(db.items);
-        if (db.matches) setMatches(db.matches);
-        if (db.messages) setMessages(db.messages);
-        if (db.notifications) setNotifications(db.notifications);
-        if (db.claims) setClaims(db.claims);
+        if (Array.isArray(db.items) && (db.items.length > 0 || db.users?.length > 0)) {
+          setItems(db.items);
+        }
+        if (Array.isArray(db.matches)) setMatches(db.matches);
+        if (Array.isArray(db.messages)) setMessages(db.messages);
+        if (Array.isArray(db.notifications)) setNotifications(db.notifications);
+        if (Array.isArray(db.claims)) setClaims(db.claims);
       } catch {
         if (active) setBackendConnected(false);
       }
     };
     syncFromBackend();
-    const interval = setInterval(syncFromBackend, 4000);
+    const interval = setInterval(syncFromBackend, 5000);
     return () => {
       active = false;
       clearInterval(interval);
     };
-  }, []);
+  }, [isSubmittingReport]);
 
   const pushSyncToBackend = async (partialState) => {
     try {
@@ -571,7 +611,8 @@ export default function App() {
   const unreadNotifCount = userNotifications.filter((n) => !n.isRead).length;
 
   const handleCreateReport = async (newItemData) => {
-    if (!currentUser || !activeOrgId) return;
+    if (!currentUser || !activeOrgId || isSubmittingReport) return;
+    setIsSubmittingReport(true);
 
     try {
       const res = await fetch(`${API_BASE}/items`, {
@@ -590,19 +631,33 @@ export default function App() {
         setItems(db.items);
         setMatches(db.matches);
         setNotifications(db.notifications);
+        // Ensure server also retains current user & org if Render woke from cold start
+        if (currentOrg && (!db.organizations?.some((o) => o.id === currentOrg.id) || !db.users?.some((u) => u.id === currentUser.id))) {
+          const mergedOrgs = db.organizations?.some((o) => o.id === currentOrg.id)
+            ? db.organizations
+            : [...(db.organizations || []), currentOrg];
+          const mergedUsers = db.users?.some((u) => u.id === currentUser.id)
+            ? db.users
+            : [...(db.users || []), currentUser];
+          setOrganizations(mergedOrgs);
+          setUsers(mergedUsers);
+          pushSyncToBackend({ organizations: mergedOrgs, users: mergedUsers });
+        }
         if (foundMatches?.length > 0) {
           showToast(
             `AI Match Found (${foundMatches[0].confidenceScore}% ${foundMatches[0].confidenceTier})! Notification sent.`
           );
           setActivePage("matches");
         } else {
-          showToast("Report saved to shared server! AI will notify you automatically when matched.");
+          showToast("Report saved! AI will notify you automatically when matched.");
           setActivePage("dashboard");
         }
         return;
       }
     } catch {
       // Fall through to instant client-side AI matcher if offline
+    } finally {
+      setIsSubmittingReport(false);
     }
 
     let visualSig = null;
@@ -1123,20 +1178,18 @@ export default function App() {
         )}
 
         {activePage === "report-lost" && (
-          <ReportLostPage currentOrg={currentOrg} onSubmit={handleCreateReport} />
+          <ReportLostPage
+            currentOrg={currentOrg}
+            isSubmitting={isSubmittingReport}
+            onSubmit={handleCreateReport}
+          />
         )}
 
         {activePage === "report-found" && (
-          <ReportFoundPage currentOrg={currentOrg} onSubmit={handleCreateReport} />
-        )}
-
-        {activePage === "matches" && (
-          <MatchesPage
-            matches={orgMatches}
-            items={items}
-            currentUser={currentUser}
-            onOpenChat={(matchId) => setActiveChatMatchId(matchId)}
-            onOpenClaim={(match) => setClaimTargetMatch(match)}
+          <ReportFoundPage
+            currentOrg={currentOrg}
+            isSubmitting={isSubmittingReport}
+            onSubmit={handleCreateReport}
           />
         )}
 
@@ -2003,7 +2056,7 @@ function HomePage({
 // 2. REPORT LOST ITEM PAGE
 // ============================================================================
 
-function ReportLostPage({ currentOrg, onSubmit }) {
+function ReportLostPage({ currentOrg, isSubmitting, onSubmit }) {
   const [reportMode, setReportMode] = useState("description");
   const [title, setTitle] = useState("");
   const [category, setCategory] = useState("Stationery");
@@ -2020,12 +2073,11 @@ function ReportLostPage({ currentOrg, onSubmit }) {
   const [isValuableEmergency, setIsValuableEmergency] = useState(false);
   const [imageUrls, setImageUrls] = useState([]);
 
-  const handleFileUpload = (e) => {
+  const handleFileUpload = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => setImageUrls([reader.result]);
-    reader.readAsDataURL(file);
+    const compressed = await compressImageFile(file);
+    if (compressed) setImageUrls([compressed]);
   };
 
   const handleFormSubmit = (e) => {
@@ -2315,9 +2367,10 @@ function ReportLostPage({ currentOrg, onSubmit }) {
 
           <button
             type="submit"
-            className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-sm shadow-sm transition"
+            disabled={isSubmitting}
+            className="w-full py-3 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white font-bold text-sm shadow-sm transition"
           >
-            Submit Lost Report & Run AI Match
+            {isSubmitting ? "Analyzing & Saving Report..." : "Submit Lost Report & Run AI Match"}
           </button>
         </form>
       </div>
@@ -2329,7 +2382,7 @@ function ReportLostPage({ currentOrg, onSubmit }) {
 // 3. REPORT FOUND ITEM PAGE
 // ============================================================================
 
-function ReportFoundPage({ currentOrg, onSubmit }) {
+function ReportFoundPage({ currentOrg, isSubmitting, onSubmit }) {
   const [title, setTitle] = useState("");
   const [category, setCategory] = useState("Stationery");
   const [customCategory, setCustomCategory] = useState("");
@@ -2349,18 +2402,9 @@ function ReportFoundPage({ currentOrg, onSubmit }) {
     const files = Array.from(e.target.files || []);
     if (!files.length) return;
     setAiScanning(true);
-    Promise.all(
-      files.map(
-        (file) =>
-          new Promise((resolve) => {
-            const r = new FileReader();
-            r.onload = () => resolve(r.result);
-            r.readAsDataURL(file);
-          })
-      )
-    ).then((urls) => {
-      setImageUrls(urls);
-      setTimeout(() => setAiScanning(false), 350);
+    Promise.all(files.map((file) => compressImageFile(file))).then((urls) => {
+      setImageUrls(urls.filter(Boolean));
+      setTimeout(() => setAiScanning(false), 250);
     });
   };
 
@@ -2592,9 +2636,12 @@ function ReportFoundPage({ currentOrg, onSubmit }) {
 
           <button
             type="submit"
-            className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-sm shadow-sm transition"
+            disabled={isSubmitting}
+            className="w-full py-3 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold text-sm shadow-sm transition"
           >
-            Submit Found Item & Notify Matching Owners
+            {isSubmitting
+              ? "Running Gemini Vision AI & Saving..."
+              : "Submit Found Item & Notify Matching Owners"}
           </button>
         </form>
       </div>
